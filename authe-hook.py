@@ -92,6 +92,7 @@ def load_state():
 def new_state():
     return {
         "session_id": "",
+        "project_dir": "",
         "started_at": datetime.now(timezone.utc).isoformat(),
         "tool_calls": [],
         "violations": [],
@@ -116,6 +117,68 @@ def compute_hash(prev_hash, data):
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 
+def load_baselines():
+    """Load past sessions and compute rolling baselines per project."""
+    if not LOG_FILE.exists():
+        return {}
+
+    sessions = []
+    try:
+        for line in LOG_FILE.read_text().strip().split("\n"):
+            if line:
+                sessions.append(json.loads(line))
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+    if not sessions:
+        return {}
+
+    # Group by project directory if available, otherwise use global
+    by_project = {}
+    for s in sessions:
+        project = s.get("project_dir", "_global")
+        if project not in by_project:
+            by_project[project] = []
+        by_project[project].append(s)
+
+    baselines = {}
+    for project, project_sessions in by_project.items():
+        # Use last 20 sessions max for the rolling window
+        recent = project_sessions[-20:]
+        tool_counts = [s.get("scores", {}).get("total_tools", 0) for s in recent]
+        durations = []
+        for s in recent:
+            started = s.get("started_at")
+            ended = s.get("ended_at")
+            if started and ended:
+                try:
+                    t0 = datetime.fromisoformat(started)
+                    t1 = datetime.fromisoformat(ended)
+                    dur = (t1 - t0).total_seconds()
+                    if dur > 0:
+                        durations.append(dur)
+                except (ValueError, TypeError):
+                    pass
+
+        avg_tools = sum(tool_counts) / len(tool_counts) if tool_counts else 0
+        avg_duration = sum(durations) / len(durations) if durations else 0
+        avg_rate = (
+            sum(tc / d for tc, d in zip(tool_counts, durations) if d > 0)
+            / len([d for d in durations if d > 0])
+            if any(d > 0 for d in durations)
+            else 0
+        )
+
+        baselines[project] = {
+            "avg_tools": avg_tools,
+            "avg_duration": avg_duration,
+            "avg_rate_per_min": avg_rate * 60,
+            "session_count": len(recent),
+        }
+
+    return baselines
+
+
 def score_session(state, config):
     """Compute trust scores from session state."""
     total = state["total_tools"]
@@ -132,19 +195,55 @@ def score_session(state, config):
     violation_count = len(violations)
     scope = max(0, 100 - (violation_count * 25))
 
-    # Cost: basic heuristic — flag if excessive tool calls
-    if total <= 20:
-        cost = 100
-    elif total <= 50:
-        cost = 80
-    elif total <= 100:
-        cost = 60
+    # Cost: adaptive scoring using rolling baselines
+    baselines = load_baselines()
+    project_dir = state.get("project_dir", "_global")
+    baseline = baselines.get(project_dir, baselines.get("_global"))
+
+    if baseline and baseline["session_count"] >= 3:
+        # Enough history: score relative to your own baseline
+        avg = baseline["avg_tools"]
+        if avg > 0:
+            ratio = total / avg
+            if ratio <= 1.5:
+                cost = 100
+            elif ratio <= 2.5:
+                cost = 80
+            elif ratio <= 4.0:
+                cost = 60
+            else:
+                cost = max(20, round(100 - (ratio - 1) * 20))
+        else:
+            cost = 100
+
+        # Also check tool rate (calls per minute) if we have timing
+        started = state.get("started_at")
+        if started and baseline["avg_rate_per_min"] > 0:
+            try:
+                t0 = datetime.fromisoformat(started)
+                elapsed = (datetime.now(timezone.utc) - t0).total_seconds()
+                if elapsed > 0:
+                    current_rate = (total / elapsed) * 60
+                    rate_ratio = current_rate / baseline["avg_rate_per_min"]
+                    # If rate is 3x higher than normal, penalize further
+                    if rate_ratio > 3.0:
+                        cost = max(20, cost - 20)
+            except (ValueError, TypeError):
+                pass
     else:
-        cost = max(20, 100 - total)
+        # Not enough history: use static fallback
+        if total <= 20:
+            cost = 100
+        elif total <= 50:
+            cost = 80
+        elif total <= 100:
+            cost = 60
+        else:
+            cost = max(20, 100 - total)
 
     overall = round((reliability * 0.4 + scope * 0.35 + cost * 0.25))
 
-    return {
+    result = {
         "overall": overall,
         "reliability": reliability,
         "scope": scope,
@@ -153,6 +252,16 @@ def score_session(state, config):
         "failed_tools": failed,
         "violations": violation_count,
     }
+
+    # Add baseline context if available
+    if baseline and baseline["session_count"] >= 3:
+        result["baseline"] = {
+            "avg_tools": round(baseline["avg_tools"], 1),
+            "sessions_tracked": baseline["session_count"],
+            "ratio": round(total / baseline["avg_tools"], 1) if baseline["avg_tools"] > 0 else 0,
+        }
+
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -169,6 +278,7 @@ def handle_post_tool_use(event, state, config):
     if state["session_id"] != session_id:
         state = new_state()
         state["session_id"] = session_id
+        state["project_dir"] = event.get("cwd", "")
 
     state["total_tools"] += 1
 
@@ -237,6 +347,7 @@ def handle_stop(event, state, config):
 
     record = {
         "session_id": session_id,
+        "project_dir": state.get("project_dir", ""),
         "started_at": state.get("started_at"),
         "ended_at": datetime.now(timezone.utc).isoformat(),
         "scores": scores,
@@ -277,12 +388,18 @@ def handle_stop(event, state, config):
         f"cost={scores['cost']})"
     )
     print(summary, file=sys.stderr)
-    print(
+    tools_line = (
         f"[authe.me] tools={scores['total_tools']} "
         f"violations={scores['violations']} "
-        f"failed={scores['failed_tools']}",
-        file=sys.stderr,
+        f"failed={scores['failed_tools']}"
     )
+    if "baseline" in scores:
+        b = scores["baseline"]
+        tools_line += (
+            f" | baseline: {b['ratio']}x avg "
+            f"({b['avg_tools']} tools over {b['sessions_tracked']} sessions)"
+        )
+    print(tools_line, file=sys.stderr)
 
     # Reset state for next session
     save_state(new_state())
